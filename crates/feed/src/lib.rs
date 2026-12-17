@@ -545,6 +545,10 @@ pub struct Feed {
     /// `None` keeps every level, which is what an order feed always does:
     /// its levels carry the venue order ids the simulator queues against.
     max_book_depth_bps: Option<f64>,
+    /// Timestamp of the most recent book snapshot or book update applied to
+    /// this feed. Trades do not advance it, so a trade stream cannot mask a
+    /// stalled book.
+    last_book_timestamp: Option<Timestamp>,
 }
 
 impl Feed {
@@ -564,6 +568,7 @@ impl Feed {
             level_updates_seed: true,
             level_updates_to_seed: LEVEL_UPDATES_TO_SEED,
             max_book_depth_bps: None,
+            last_book_timestamp: None,
         }
     }
 
@@ -655,7 +660,18 @@ impl Feed {
             level_updates_seed: true,
             level_updates_to_seed: LEVEL_UPDATES_TO_SEED,
             max_book_depth_bps: None,
+            last_book_timestamp: None,
         }
+    }
+
+    /// Record the timestamp of the snapshot that built this feed.
+    pub fn with_last_book_timestamp(mut self, timestamp: Option<Timestamp>) -> Self {
+        self.last_book_timestamp = timestamp;
+        self
+    }
+
+    pub fn last_book_timestamp(&self) -> Option<Timestamp> {
+        self.last_book_timestamp
     }
 
     /// Give each side the curve ranges a book snapshot lists for its
@@ -743,6 +759,7 @@ impl Feed {
         price: f64,
         qty_after: f64,
     ) -> BookUpdate {
+        self.last_book_timestamp = Some(timestamp);
         let (qty_before, qty_after) = match side {
             Side::Buy => self.buy_book.set_level_quantity(price, qty_after),
             Side::Sell => self.sell_book.set_level_quantity(price, qty_after),
@@ -768,6 +785,7 @@ impl Feed {
         order_id: impl Into<OrderId>,
         order_qty_after: f64,
     ) -> OrderBookUpdate {
+        self.last_book_timestamp = Some(timestamp);
         let order_id = order_id.into();
         let (qty_before, qty_after) = match side {
             Side::Buy => self
@@ -814,6 +832,7 @@ impl Feed {
 
     /// What a level update does to the feed besides changing its level.
     fn record_level_update(&mut self, update: &BookUpdate) {
+        self.last_book_timestamp = Some(update.timestamp);
         self.level_updates = self.level_updates.saturating_add(1);
         if self.level_updates_seed
             && self.level_updates_to_seed > 1
@@ -1027,6 +1046,7 @@ impl Feed {
 
     pub fn apply_order_book_update(&mut self, update: &OrderBookUpdate) {
         let book_update = &update.book_update;
+        self.last_book_timestamp = Some(book_update.timestamp);
         if let (Some(previous_side), Some(previous_price)) =
             (update.previous_order_side, update.previous_order_price)
         {
@@ -1163,6 +1183,7 @@ impl Feed {
             self.buy_book.aggregate_levels(),
             self.sell_book.aggregate_levels(),
         )
+        .with_timestamp(self.last_book_timestamp)
     }
 
     pub fn has_book_data(&self) -> bool {
@@ -2078,6 +2099,32 @@ mod tests {
             feed.to_book_event().best_bid(),
             Some(AggregateBookLevel::new(100.0, 10.0))
         );
+    }
+
+    #[test]
+    fn book_event_carries_last_applied_book_timestamp_and_ignores_trades() {
+        let mut feed = Feed::new("KURU2.WETHUSDC");
+        assert_eq!(feed.to_book_event().timestamp, None);
+
+        feed.apply_book_update(&BookUpdate::new(100, Side::Buy, 100.0, 0.0, 5.0));
+        assert_eq!(feed.to_book_event().timestamp, Some(100));
+
+        // A delayed book update records the timestamp of the update actually applied.
+        feed.apply_book_update(&BookUpdate::new(80, Side::Sell, 101.0, 0.0, 3.0));
+        assert_eq!(feed.to_book_event().timestamp, Some(80));
+
+        // An order-level book update updates it.
+        feed.apply_order_book_update(&OrderBookUpdate::new(
+            BookUpdate::new(250, Side::Buy, 100.0, 5.0, 6.0),
+            "o1",
+            1.0,
+        ));
+        assert_eq!(feed.to_book_event().timestamp, Some(250));
+
+        // A trade impacting the book must not mask a stalled book feed.
+        let trade = TradeUpdate::new(999, Side::Sell, 100.0, 1.0);
+        assert!(feed.apply_trade_impact(&trade));
+        assert_eq!(feed.to_book_event().timestamp, Some(250));
     }
 
     #[test]
