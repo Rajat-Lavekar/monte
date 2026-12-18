@@ -160,11 +160,21 @@ pub fn format_expiry_date(expiry_secs: u64) -> String {
 
 /// Extract the canonical uppercase asset token from a Pendle SY symbol
 /// (stripping leading `SY-` and trailing `-scaled18`), falling back to `pt_symbol`.
-fn canonical_asset_part(sy_symbol: &str, pt_symbol: &str) -> Result<String, String> {
+pub fn canonical_asset_part_for_venue(
+    venue: &str,
+    sy_symbol: &str,
+    pt_symbol: &str,
+) -> Result<String, String> {
     let symbol = sy_symbol.trim().to_ascii_uppercase();
     let trimmed = symbol.strip_prefix("SY-").unwrap_or(&symbol);
     let trimmed = trimmed.strip_suffix("-SCALED18").unwrap_or(trimmed);
-    symbol_part(VENUE, trimmed).or_else(|_| symbol_part(VENUE, pt_symbol))
+    // Removing the affixes can expose internal separators in a valid SY symbol.
+    let trimmed = trimmed.trim_matches(['.', '-', '_', ' ']);
+    symbol_part(venue, trimmed).or_else(|_| symbol_part(venue, pt_symbol))
+}
+
+fn canonical_asset_part(sy_symbol: &str, pt_symbol: &str) -> Result<String, String> {
+    canonical_asset_part_for_venue(VENUE, sy_symbol, pt_symbol)
 }
 
 /// Decode a signed two's-complement 32-byte `int256` word into `i128`.
@@ -290,6 +300,8 @@ pub fn resolve(
         ));
     }
 
+    crate::asset_symbol::validate(VENUE, &chain.sy_symbol)?;
+    crate::asset_symbol::validate(VENUE, &chain.pt_symbol)?;
     let asset_part = canonical_asset_part(&chain.sy_symbol, &chain.pt_symbol)?;
     let date_part = format_expiry_date(chain.expiry);
     let addr6 = market_hex[2..8].to_ascii_uppercase();
@@ -304,7 +316,10 @@ pub fn resolve(
             && chain.accounting_asset_decimals < 18);
 
     let accounting_asset_symbol = match chain.accounting_asset_symbol.as_deref() {
-        Some(sym) if !sym.trim().is_empty() => sym.trim().to_owned(),
+        Some(sym) if !sym.is_empty() => {
+            crate::asset_symbol::validate(VENUE, sym)?;
+            sym.to_owned()
+        }
         _ if accounting_bytes == [0u8; 20] => chain_spec.native_symbol.to_owned(),
         _ => asset_part,
     };
